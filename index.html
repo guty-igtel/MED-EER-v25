@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>MED EER v25</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.3/dist/leaflet.css"/>
+<style>
+body{font-family:Arial,sans-serif;margin:0}
+header{background:#0b63a5;color:#fff;padding:10px}
+#main{padding:10px}
+#map{height:360px;border:1px solid #ccc}
+input,button,select,textarea{margin:4px;padding:6px}
+textarea{width:calc(100% - 16px);min-height:90px;box-sizing:border-box}
+.point-label,.sector-label{
+  color:#fff;
+  font-weight:bold;
+  background:transparent !important;
+  border:none !important;
+  box-shadow:none !important;
+  white-space:nowrap;
+  text-shadow:
+    -1px -1px 3px #000,
+     1px -1px 3px #000,
+    -1px  1px 3px #000,
+     1px  1px 3px #000;
+}
+.point-label{font-size:13px}
+.sector-label{font-size:13px}
+table{width:100%;border-collapse:collapse;margin-top:10px}
+th,td{border:1px solid #ccc;padding:5px;text-align:center}
+th{background:#eee}
+#preview{max-width:100%;display:none;margin-top:10px}
+#status{font-size:12px;color:#555;margin:4px 0 8px 4px}
+.small{font-size:12px;color:#555}
+.danger{background:#b42318;color:#fff;border:1px solid #8f1d13}
+.leaflet-div-icon{background:transparent;border:none}
+#coordsDMS{font-size:13px;color:#333;margin:4px}
+</style>
+</head>
+<body>
+
+<header><h3 style="margin:0">MED EER v25</h3></header>
+
+<div id="main">
+
+<button id="btnNewWork">Nuevo trabajo</button>
+
+<br>
+
+<input id="name" placeholder="Emplazamiento">
+<input id="date" placeholder="Fecha">
+<input id="equipo" placeholder="Equipo">
+<input id="tecnico" placeholder="Técnico">
+
+<h4>Observaciones</h4>
+<textarea id="observaciones" placeholder="Observaciones del trabajo"></textarea>
+
+<br>
+
+<input id="lat" placeholder="Lat">
+<input id="lng" placeholder="Lng">
+<button id="btnSet">Marcar estación</button>
+<button id="btnGPS">Usar mi ubicación</button>
+<button id="btnMove">Mover centro</button>
+<div id="coordsDMS"></div>
+<div id="status"></div>
+
+<div id="map"></div>
+
+<h4>Sectores</h4>
+<input id="angle" placeholder="Ángulo">
+<button id="btnAddSector">Añadir</button>
+<ul id="sectorList"></ul>
+
+<h4>Puntos</h4>
+<table>
+<thead>
+<tr><th>P</th><th>Hora</th><th>Valor</th><th>E.S.</th><th>Tipo E.S.</th><th>Dist</th><th>Ori</th><th>X</th></tr>
+</thead>
+<tbody id="tbody"></tbody>
+</table>
+
+<h4>Captura</h4>
+<input type="file" id="imgInput" accept="image/*">
+<div class="small">Opcional. Se insertará en el PDF manteniendo la proporción.</div>
+<img id="preview">
+
+<button id="btnPDF">Exportar PDF</button>
+
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.3/dist/leaflet.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+<script>
+const el = (id) => document.getElementById(id);
+const STORAGE_KEY = "medEER_v25_from_v24";
+
+let map = L.map('map').setView([40.4,-3.7],17);
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+  attribution: 'Tiles © Esri'
+}).addTo(map);
+
+let station = null;
+let measures = [];
+let sectors = [];
+let layers = [];
+let moveMode = false;
+
+const sensitiveOptions = [
+  {value:'', label:'-'},
+  {value:'PP', label:'PP'},
+  {value:'RA', label:'RA'},
+  {value:'ES', label:'ES'},
+  {value:'HS', label:'HS'}
+];
+
+function toDMS(coord,isLat){
+  const dir = coord >= 0 ? (isLat ? 'N' : 'E') : (isLat ? 'S' : 'W');
+  const abs = Math.abs(coord);
+  const deg = Math.floor(abs);
+  const minFloat = (abs - deg) * 60;
+  const min = Math.floor(minFloat);
+  let sec = ((minFloat - min) * 60);
+  sec = sec.toFixed(2);
+  return `${deg}° ${min}' ${sec}" ${dir}`;
+}
+
+function updateDMS(){
+  if(!station){
+    el('coordsDMS').textContent = '';
+    return;
+  }
+  el('coordsDMS').innerHTML = `Lat: ${toDMS(station.lat, true)}<br>Lng: ${toDMS(station.lng, false)}`;
+}
+
+function clearMap(){
+  layers.forEach(l => {
+    try { map.removeLayer(l); } catch(e) {}
+  });
+  layers = [];
+}
+
+function bearing(lat1,lon1,lat2,lon2){
+  let y=Math.sin((lon2-lon1)*Math.PI/180)*Math.cos(lat2*Math.PI/180);
+  let x=Math.cos(lat1*Math.PI/180)*Math.sin(lat2*Math.PI/180)-
+        Math.sin(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.cos((lon2-lon1)*Math.PI/180);
+  return Math.round((Math.atan2(y,x)*180/Math.PI+360)%360);
+}
+
+function dest(lat,lng,d,a){
+  let R=6371000;
+  let br=a*Math.PI/180;
+  let lat1=lat*Math.PI/180;
+  let lon1=lng*Math.PI/180;
+  let lat2=Math.asin(Math.sin(lat1)*Math.cos(d/R)+Math.cos(lat1)*Math.sin(d/R)*Math.cos(br));
+  let lon2=lon1+Math.atan2(Math.sin(br)*Math.sin(d/R)*Math.cos(lat1),Math.cos(d/R)-Math.sin(lat1)*Math.sin(lat2));
+  return {lat:lat2*180/Math.PI,lng:lon2*180/Math.PI};
+}
+
+function redraw(){
+  clearMap();
+  if(!station) {
+    updateDMS();
+    return;
+  }
+
+  layers.push(L.circleMarker([station.lat,station.lng],{
+    radius:8,
+    color:'#1f4f9c',
+    fillColor:'#ffffff',
+    fillOpacity:1,
+    weight:3
+  }).addTo(map));
+
+  layers.push(L.circle([station.lat,station.lng],{
+    radius:100,
+    color:'blue',
+    fillOpacity:0.08,
+    weight:3
+  }).addTo(map));
+
+  sectors.forEach((a,i)=>{
+    let end=dest(station.lat,station.lng,100,a);
+    layers.push(L.polyline([[station.lat,station.lng],[end.lat,end.lng]],{
+      color:'red',
+      weight:3
+    }).addTo(map));
+
+    layers.push(L.marker([end.lat,end.lng],{
+      zIndexOffset: 200,
+      icon:L.divIcon({
+        className:'',
+        html:`<div class="sector-label">S${i+1} - ${a}°</div>`,
+        iconSize:[90,20],
+        iconAnchor:[0,10]
+      })
+    }).addTo(map));
+  });
+
+  measures.forEach((p,i)=>{
+    layers.push(L.circleMarker([p.lat,p.lng],{
+      radius:6,
+      color:'#0066cc',
+      fillColor:'#4da3ff',
+      fillOpacity:1,
+      weight:2
+    }).addTo(map));
+
+    layers.push(L.marker([p.lat,p.lng],{
+      zIndexOffset: 1000,
+      icon:L.divIcon({
+        className:'',
+        html:`<div class="point-label">P${i+1}</div>`,
+        iconSize:[36,20],
+        iconAnchor:[-8,18]
+      })
+    }).addTo(map));
+  });
+
+  updateDMS();
+}
+
+function saveWork(){
+  const data = {
+    fields: {
+      name: el('name').value,
+      date: el('date').value,
+      equipo: el('equipo').value,
+      tecnico: el('tecnico').value,
+      observaciones: el('observaciones').value,
+      lat: el('lat').value,
+      lng: el('lng').value
+    },
+    station,
+    measures,
+    sectors,
+    preview: (el('preview').src && el('preview').style.display !== 'none') ? el('preview').src : ''
+  };
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch (e) {
+    console.error("No se pudo guardar en localStorage", e);
+  }
+}
+
+function loadWork(){
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (!raw) return;
+  try {
+    const data = JSON.parse(raw);
+    if (data.fields) {
+      el('name').value = data.fields.name || '';
+      el('date').value = data.fields.date || '';
+      el('equipo').value = data.fields.equipo || '';
+      el('tecnico').value = data.fields.tecnico || '';
+      el('observaciones').value = data.fields.observaciones || '';
+      el('lat').value = data.fields.lat || '';
+      el('lng').value = data.fields.lng || '';
+    }
+    station = data.station || null;
+    measures = Array.isArray(data.measures) ? data.measures.map(m => ({
+      ...m,
+      hora: m.hora || '',
+      valor: m.valor || '',
+      es: m.es || 'No',
+      tipoEs: m.tipoEs || ''
+    })) : [];
+    sectors = Array.isArray(data.sectors) ? data.sectors : [];
+    if (data.preview) {
+      el('preview').src = data.preview;
+      el('preview').style.display = 'block';
+    }
+    renderSectors();
+    renderTable();
+    if (station) {
+      map.setView([station.lat, station.lng], 18);
+    }
+    redraw();
+  } catch(e) {
+    console.error("No se pudo cargar trabajo guardado", e);
+  }
+}
+
+function setStationFromInputs(){
+  const lat = parseFloat(el('lat').value);
+  const lng = parseFloat(el('lng').value);
+  if (Number.isNaN(lat) || Number.isNaN(lng)) {
+    alert('Coords inválidas');
+    return;
+  }
+  station = {lat, lng};
+  map.setView([lat,lng],18);
+  redraw();
+  saveWork();
+}
+
+el('btnSet').addEventListener('click', setStationFromInputs);
+
+el('btnGPS').addEventListener('click', () => {
+  const status = el('status');
+  status.textContent = 'Obteniendo ubicación...';
+
+  if (!window.isSecureContext) {
+    status.textContent = 'La ubicación requiere HTTPS.';
+    alert('La ubicación requiere HTTPS.');
+    return;
+  }
+
+  if (!navigator.geolocation) {
+    status.textContent = 'Este navegador no soporta geolocalización.';
+    alert('Este navegador no soporta geolocalización.');
+    return;
+  }
+
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+      el('lat').value = lat.toFixed(6);
+      el('lng').value = lng.toFixed(6);
+      station = {lat, lng};
+      map.setView([lat, lng], 18);
+      redraw();
+      saveWork();
+      status.textContent = 'Ubicación obtenida correctamente.';
+    },
+    (err) => {
+      let msg = err.message || 'No se pudo obtener la ubicación.';
+      if (err.code === 1) msg = 'Permiso denegado';
+      if (err.code === 2) msg = 'Posición no disponible';
+      if (err.code === 3) msg = 'Tiempo de espera agotado';
+      status.textContent = 'Error GPS: ' + msg;
+      alert('GPS: ' + msg);
+    },
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+  );
+});
+
+el('btnMove').addEventListener('click', () => {
+  moveMode = true;
+  alert('Toca en mapa para mover centro');
+});
+
+map.on('click', e => {
+  if (moveMode) {
+    station = {lat:e.latlng.lat, lng:e.latlng.lng};
+    el('lat').value = station.lat.toFixed(6);
+    el('lng').value = station.lng.toFixed(6);
+    moveMode = false;
+    redraw();
+    saveWork();
+    return;
+  }
+
+  if (!station) return;
+
+  let dist = Math.round(map.distance([station.lat,station.lng], e.latlng));
+  if (dist > 100) return;
+
+  let ori = bearing(station.lat,station.lng,e.latlng.lat,e.latlng.lng);
+  measures.push({lat:e.latlng.lat,lng:e.latlng.lng,dist,ori,hora:"",valor:"",es:"No",tipoEs:""});
+  renderTable();
+  redraw();
+  saveWork();
+});
+
+el('btnAddSector').addEventListener('click', () => {
+  let a = parseFloat(el('angle').value);
+  if (Number.isNaN(a)) return;
+  sectors.push(a);
+  sectors.sort((a,b)=>a-b);
+  el('angle').value = '';
+  renderSectors();
+  redraw();
+  saveWork();
+});
+
+function removeSector(i){
+  sectors.splice(i,1);
+  sectors.sort((a,b)=>a-b);
+  renderSectors();
+  redraw();
+  saveWork();
+}
+window.removeSector = removeSector;
+
+function renderSectors(){
+  const ul = el('sectorList');
+  ul.innerHTML = "";
+  sectors.forEach((a,i)=>{
+    let li = document.createElement("li");
+    li.innerHTML = `S${i+1} - ${a}° <button onclick="removeSector(${i})">X</button>`;
+    ul.appendChild(li);
+  });
+}
+
+function deleteMeasure(i){
+  measures.splice(i,1);
+  renderTable();
+  redraw();
+  saveWork();
+}
+window.deleteMeasure = deleteMeasure;
+
+function buildTipoOptions(selected){
+  return sensitiveOptions.map(opt => 
+    `<option value="${opt.value}" ${selected===opt.value?'selected':''}>${opt.label}</option>`
+  ).join('');
+}
+
+function renderTable(){
+  const tbody = el('tbody');
+  tbody.innerHTML = "";
+  measures.forEach((m,i)=>{
+    let tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>P${i+1}</td>
+      <td><input value="${m.hora||''}" data-i="${i}" data-f="hora"></td>
+      <td><input value="${m.valor||''}" data-i="${i}" data-f="valor"></td>
+      <td>
+        <select data-i="${i}" data-f="es">
+          <option value="No" ${m.es==='No'?'selected':''}>No</option>
+          <option value="Sí" ${m.es==='Sí'?'selected':''}>Sí</option>
+        </select>
+      </td>
+      <td>
+        <select data-i="${i}" data-f="tipoEs" ${m.es==='Sí' ? '' : 'disabled'}>
+          ${buildTipoOptions(m.tipoEs||'')}
+        </select>
+      </td>
+      <td>${m.dist}</td>
+      <td>${m.ori}</td>
+      <td><button class="danger" onclick="deleteMeasure(${i})">X</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  tbody.querySelectorAll('input, select').forEach(ctrl => {
+    ctrl.addEventListener('change', (e) => {
+      const i = parseInt(e.target.dataset.i, 10);
+      const f = e.target.dataset.f;
+      measures[i][f] = e.target.value;
+
+      if (f === 'es') {
+        if (e.target.value === 'No') {
+          measures[i].tipoEs = '';
+        }
+        renderTable();
+      }
+      saveWork();
+    });
+  });
+}
+
+el('imgInput').addEventListener('change', e => {
+  let file = e.target.files[0];
+  if (!file) return;
+  let r = new FileReader();
+  r.onload = ev => {
+    el('preview').src = ev.target.result;
+    el('preview').style.display = 'block';
+    saveWork();
+  };
+  r.readAsDataURL(file);
+});
+
+['name','date','equipo','tecnico','lat','lng','observaciones'].forEach(id => {
+  el(id).addEventListener('input', saveWork);
+});
+
+el('btnNewWork').addEventListener('click', () => {
+  if (!confirm('¿Borrar trabajo actual?')) return;
+  localStorage.removeItem(STORAGE_KEY);
+  station = null;
+  measures = [];
+  sectors = [];
+  moveMode = false;
+  clearMap();
+  el('name').value = '';
+  el('date').value = '';
+  el('equipo').value = '';
+  el('tecnico').value = '';
+  el('observaciones').value = '';
+  el('lat').value = '';
+  el('lng').value = '';
+  el('angle').value = '';
+  el('status').textContent = '';
+  el('coordsDMS').innerHTML = '';
+  el('preview').src = '';
+  el('preview').style.display = 'none';
+  renderSectors();
+  renderTable();
+  map.setView([40.4,-3.7],17);
+});
+
+el('btnPDF').addEventListener('click', () => {
+  const {jsPDF}=window.jspdf;
+  let pdf=new jsPDF();
+
+  pdf.text("Emplazamiento: "+(el('name').value||''),10,10);
+  pdf.text("Fecha: "+(el('date').value||''),10,20);
+  pdf.text("Equipo: "+(el('equipo').value||''),10,30);
+  pdf.text("Tecnico: "+(el('tecnico').value||''),10,40);
+
+  let y=50;
+  if (station) {
+    pdf.text("Latitud: " + toDMS(station.lat, true), 10, y);
+    y += 10;
+    pdf.text("Longitud: " + toDMS(station.lng, false), 10, y);
+    y += 10;
+  }
+
+  const obs = el('observaciones').value || '';
+  if (obs) {
+    pdf.text("Observaciones:",10,y);
+    y += 6;
+    const lines = pdf.splitTextToSize(obs, 180);
+    pdf.text(lines, 10, y);
+    y += lines.length * 6 + 4;
+  }
+
+  if(el('preview').src){
+    let img = new Image();
+    img.onload = function() {
+      let ratio = img.width / img.height;
+      let w = 180;
+      let h = w / ratio;
+      pdf.addImage(el('preview').src,'JPEG',10,y,w,h);
+      y += h + 10;
+      drawTable(pdf, y);
+      pdf.save("med_eer.pdf");
+    };
+    img.src = el('preview').src;
+  } else {
+    drawTable(pdf, y);
+    pdf.save("med_eer.pdf");
+  }
+});
+
+function drawTable(pdf, y){
+  pdf.setFontSize(10);
+  pdf.text("Punto",10,y);
+  pdf.text("Hora",28,y);
+  pdf.text("Valor",48,y);
+  pdf.text("E.S.",72,y);
+  pdf.text("Tipo",90,y);
+  pdf.text("Dist",115,y);
+  pdf.text("Ori",140,y);
+  y += 4;
+  pdf.line(10,y,165,y);
+  y += 6;
+
+  measures.forEach((m,i)=>{
+    pdf.text(`P${i+1}`,10,y);
+    pdf.text(String(m.hora||'-'),28,y);
+    pdf.text(String(m.valor||'-'),48,y);
+    pdf.text(String(m.es||'-'),72,y);
+    pdf.text(String(m.tipoEs||'-'),90,y);
+    pdf.text(String(m.dist),115,y);
+    pdf.text(String(m.ori),140,y);
+    y += 6;
+  });
+
+  y += 6;
+  pdf.setFontSize(9);
+  pdf.text("Tipo E.S.: PP = parques públicos | RA = residencias de ancianos | ES = colegios o guarderías | HS = hospitales y centros de salud", 10, y);
+}
+
+loadWork();
+</script>
+</body>
+</html>
